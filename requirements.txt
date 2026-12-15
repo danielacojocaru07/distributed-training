@@ -1,0 +1,7 @@
+# CPU-only PyTorch:
+#   pip install -r requirements.txt --index-url https://download.pytorch.org/whl/cpu --extra-index-url https://pypi.org/simple
+torch>=2.4
+torchvision>=0.19
+numpy
+matplotlib   # week 4: speedup plots
+pytest       # unit tests (ring / PS correctness)
