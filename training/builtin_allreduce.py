@@ -1,20 +1,69 @@
-# S4 — data parallel with PyTorch's dist.all_reduce.   run(rank, world_size, params)
-# Do this one first of the distributed setups: it is the easiest.
-#
-# Idea: N processes, each with a full copy of the model, each training on its own 1/N of the data.
-#       After backward the processes average their gradients, so every copy takes the same step
-#       and the copies stay identical.
-#
-# Start from single.py and add:
-#   - init_process(rank, world_size) at the start, destroy_process_group() at the end
-#   - the data: shard = rank, num_shards = world_size
-#   - between backward() and step():
-#       flat gradient -> dist.all_reduce(grads)   (afterwards: the SUM over all processes, in every process)
-#       -> divide by world_size -> write back into the model
-#   - only rank 0 evaluates, prints and saves (all copies are the same anyway)
-#
-# Measure: comm_time = time spent in that gradient part.
-#          bytes_per_step: you can't see what gloo sends; use the ring formula 2 * (N - 1) / N * (gradient bytes)
-#
-# Check: the result after 1 epoch must match single.py (same test loss and accuracy), because
-#        each step still uses the same 128 samples, split over N workers.
+import time
+
+import torch
+import torch.distributed as dist
+import torch.nn.functional as F
+
+from training.common import (
+    build,
+    evaluate,
+    get_flat_grads,
+    init_process,
+    num_bytes,
+    save_results,
+    set_flat_grads,
+)
+
+
+def run(rank, world_size, params):
+    """S4: data-parallel training with PyTorch's built-in dist.all_reduce."""
+    init_process(rank, world_size)
+    model, train_loader, test_loader = build(params, shard=rank, num_shards=world_size)
+    optimizer = torch.optim.SGD(model.parameters(), lr=params["lr"])
+
+    rows = []
+    for epoch in range(1, params["epochs"] + 1):
+        train_loader.sampler.set_epoch(epoch)
+        model.train()
+
+        start = time.perf_counter()
+        comm_time = 0.0
+        bytes_sent = 0.0
+        steps = len(train_loader)
+
+        for x, y in train_loader:
+            optimizer.zero_grad()
+            loss = F.cross_entropy(model(x), y)
+            loss.backward()
+
+            t = time.perf_counter()
+            grads = get_flat_grads(model)
+            dist.all_reduce(grads)
+            set_flat_grads(model, grads / world_size)
+            comm_time += time.perf_counter() - t
+
+            bytes_sent += 2 * (world_size - 1) / world_size * num_bytes(grads)
+
+            optimizer.step()
+
+        epoch_time = time.perf_counter() - start
+
+        if rank == 0:
+            test_loss, accuracy = evaluate(model, test_loader)
+            print(f"epoch {epoch}: test loss {test_loss:.4f}  acc {accuracy:.4f}  time {epoch_time:.2f}s")
+            rows.append({
+                "setup": params["setup"],
+                "workers": params["workers"],
+                "hidden": params["hidden"],
+                "epoch": epoch,
+                "test_loss": test_loss,
+                "accuracy": accuracy,
+                "epoch_time": epoch_time,
+                "comm_time": comm_time,
+                "bytes_per_step": bytes_sent / steps,
+            })
+
+    if rank == 0:
+        save_results(rows, params)
+
+    dist.destroy_process_group()

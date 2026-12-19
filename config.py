@@ -10,7 +10,7 @@ MNIST_MEAN = 0.1307
 MNIST_STD = 0.3081
 
 # --- Setups ---
-SETUPS = ["single", "ps_sync", "ps_async"] 
+SETUPS = ["single", "ps_sync", "ps_async", "allreduce", "builtin_allreduce", "ddp"] 
 WORKERS = 1
 
 # --- Model ---
